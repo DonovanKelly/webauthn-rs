@@ -1,0 +1,44 @@
+version: 1
+capability: WebAuthn authentication challenges
+source: README.md
+scenarios:
+  - id: authentication.operation-challenge
+    goal: Bind an operation digest to fresh server randomness for each attempt.
+    given:
+      actor: relying party
+      digest_bytes: 32
+    when:
+      operation_attempts_with_same_digest: 2
+      ordinary_attempts: 1
+    expect:
+      ordinary_challenge_bytes: 32
+      operation_challenge_bytes: 64
+      nonce_prefixes_differ: true
+      digest_suffix_matches: true
+      options_match_saved_state: true
+      restored_challenge_matches: true
+    checks:
+      - kind: unit
+        target: webauthn-rs-core
+        test: core::tests::operation_challenges_preserve_freshness_and_the_digest
+
+  - id: authentication.operation-assertion
+    goal: Verify the entire signed challenge against the saved operation request.
+    given:
+      actor: relying party
+      authenticator: software passkey
+      operation_challenge_bytes: 64
+    when:
+      restore_state_from_json: true
+      signed_variants: one bit changed at each byte position
+      substitute_signature_from_ordinary_sign_in: true
+    expect:
+      matching_reply_returns_registered_credential_id: true
+      changed_nonce: MismatchedChallenge
+      changed_digest: MismatchedChallenge
+      unrelated_signature: AuthenticationFailure
+      saved_state: unchanged
+    checks:
+      - kind: unit
+        target: webauthn-authenticator-rs
+        test: softpasskey::tests::operation_assertion_requires_the_entire_challenge

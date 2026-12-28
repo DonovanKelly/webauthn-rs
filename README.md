@@ -1,5 +1,26 @@
 # webauthn-rs
 
+This fork adds optional [operation binding](webauthn-rs-core/src/core.rs)
+to server authentication. Registration and ordinary authentication retain
+the upstream challenge format. The upstream security review does not cover
+the fork changes.
+
+1. Call `WebauthnCore::generate_operation_nonce` for each attempt.
+2. Include the nonce in the agreed encoding of the operation and its purpose.
+3. Calculate the SHA-256 digest of those bytes.
+4. Pass the builder, nonce and digest to `generate_challenge_authenticate_for_operation`.
+5. Save the returned state with the exact operation and an expiry on the server.
+6. Have the client check the challenge against its own copy of the operation
+   before calling WebAuthn. The challenge is the 32-byte nonce followed by
+   the 32-byte digest.
+7. Consume the unexpired state once when the assertion arrives.
+8. Verify the assertion before executing the saved operation.
+
+The application controls what the user sees. WebAuthn does not display or
+interpret the operation.
+
+## Upstream components
+
 The `webauthn-rs` project provides a suite of Rust WebAuthn (passkey) libraries:
 
 * [`webauthn-rs`](https://docs.rs/webauthn-rs/): an [opinionated](#what-do-you-mean-by-opinionated),
