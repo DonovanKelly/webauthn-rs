@@ -79,6 +79,17 @@ pub struct ChallengeRegisterBuilder {
     hints: Option<Vec<PublicKeyCredentialHints>>,
 }
 
+/// Fresh random bytes for one operation. Only the relying party can issue a nonce
+/// through [WebauthnCore::generate_operation_nonce]. Binding the operation consumes it.
+pub struct OperationNonce(Challenge);
+
+impl OperationNonce {
+    /// Include these bytes in the operation context before computing its digest.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// A builder allowing customisation of a client authentication challenge.
 #[derive(Debug)]
 pub struct ChallengeAuthenticateBuilder {
@@ -974,6 +985,34 @@ impl WebauthnCore {
         })
     }
 
+    /// Generate a fresh nonce for [Self::generate_challenge_authenticate_for_operation].
+    pub fn generate_operation_nonce(&self) -> OperationNonce {
+        OperationNonce(self.generate_challenge())
+    }
+
+    /**
+    Bind one authentication attempt to an operation without accepting a caller-selected nonce.
+
+    The challenge contains the 32 random nonce bytes followed by the 32 digest bytes.
+    Compute the SHA-256 digest over an unambiguous, purpose-specific encoding of the
+    operation, including the nonce. Have the client independently compute the same
+    challenge from its copy of the operation before requesting an assertion.
+
+    Keep the returned state with that operation on the server. Expire it and consume
+    it once. Verify the assertion with [Self::authenticate_credential] or
+    [Self::authenticate_single_credential] before executing the saved operation.
+    */
+    pub fn generate_challenge_authenticate_for_operation(
+        &self,
+        challenge_builder: ChallengeAuthenticateBuilder,
+        nonce: OperationNonce,
+        operation_digest: [u8; 32],
+    ) -> Result<(RequestChallengeResponse, AuthenticationState), WebauthnError> {
+        let mut challenge = nonce.0;
+        challenge.extend_from_slice(&operation_digest);
+        self.authentication_options(challenge_builder, challenge)
+    }
+
     /// Generate a new challenge for client authentication from the parameters defined by the
     /// [ChallengeAuthenticateBuilder].
     ///
@@ -988,6 +1027,14 @@ impl WebauthnCore {
         &self,
         challenge_builder: ChallengeAuthenticateBuilder,
     ) -> Result<(RequestChallengeResponse, AuthenticationState), WebauthnError> {
+        self.authentication_options(challenge_builder, self.generate_challenge())
+    }
+
+    fn authentication_options(
+        &self,
+        challenge_builder: ChallengeAuthenticateBuilder,
+        chal: Challenge,
+    ) -> Result<(RequestChallengeResponse, AuthenticationState), WebauthnError> {
         let ChallengeAuthenticateBuilder {
             creds,
             policy,
@@ -995,8 +1042,6 @@ impl WebauthnCore {
             allow_backup_eligible_upgrade,
             hints,
         } = challenge_builder;
-
-        let chal = self.generate_challenge();
 
         // Get the user's existing creds if any.
         let ac = creds
@@ -1263,6 +1308,46 @@ mod tests {
     };
 
     const AUTHENTICATOR_TIMEOUT: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn operation_challenges_preserve_freshness_and_the_digest() -> Result<(), WebauthnError> {
+        let rp = Webauthn::new_unsafe_experts_only(
+            "Example",
+            "example.com",
+            vec![Url::parse("https://example.com").unwrap()],
+            AUTHENTICATOR_TIMEOUT,
+            None,
+            None,
+        );
+        let builder = || {
+            rp.new_challenge_authenticate_builder(vec![], Some(UserVerificationPolicy::Required))
+        };
+        let (ordinary, state) = rp.generate_challenge_authenticate(builder()?)?;
+        assert_eq!(ordinary.public_key.challenge.len(), CHALLENGE_SIZE_BYTES);
+        assert_eq!(ordinary.public_key.challenge, state.challenge);
+
+        let digest = [0x5a; 32];
+        let mut previous = None;
+        for _ in 0..2 {
+            let nonce = rp.generate_operation_nonce();
+            let prefix = nonce.as_bytes().to_vec();
+            assert_eq!(prefix.len(), 32);
+            assert_ne!(previous.as_ref(), Some(&prefix));
+            let (options, state) =
+                rp.generate_challenge_authenticate_for_operation(builder()?, nonce, digest)?;
+            let challenge = options.public_key.challenge;
+            assert_eq!(
+                challenge.split_at(32),
+                (prefix.as_slice(), digest.as_slice())
+            );
+            assert_eq!(state.challenge, challenge);
+            let json = serde_json::to_vec(&state)?;
+            let restored: AuthenticationState = serde_json::from_slice(&json)?;
+            assert_eq!(restored.challenge, challenge);
+            previous = Some(prefix);
+        }
+        Ok(())
+    }
 
     // Test the crypto operations of the webauthn impl
 
