@@ -510,18 +510,23 @@ mod tests {
     use super::SoftPasskey;
     use crate::prelude::{Url, WebauthnAuthenticator};
     use std::time::Duration;
-    use webauthn_rs_core::WebauthnCore as Webauthn;
+    use webauthn_rs_core::{
+        crypto::compute_sha256,
+        error::WebauthnError,
+        proto::{AuthenticationState, Credential},
+        WebauthnCore as Webauthn,
+    };
     use webauthn_rs_proto::{AttestationConveyancePreference, UserVerificationPolicy};
 
     const AUTHENTICATOR_TIMEOUT: Duration = Duration::from_secs(60);
 
-    #[test]
-    fn webauthn_authenticator_wan_softpasskey_self_attest() {
+    fn registered_passkey() -> (Webauthn, SoftPasskey, Credential, Url) {
         let _ = tracing_subscriber::fmt::try_init();
+        let origin = Url::parse("https://localhost:8080").unwrap();
         let wan = Webauthn::new_unsafe_experts_only(
             "https://localhost:8080/auth",
             "localhost",
-            vec![url::Url::parse("https://localhost:8080").unwrap()],
+            vec![origin.clone()],
             AUTHENTICATOR_TIMEOUT,
             None,
             None,
@@ -544,7 +549,7 @@ mod tests {
 
         let mut wa = SoftPasskey::new(true);
         let r = wa
-            .do_registration(Url::parse("https://localhost:8080").unwrap(), chal)
+            .do_registration(origin.clone(), chal)
             .map_err(|e| {
                 error!("Error -> {:x?}", e);
                 e
@@ -552,14 +557,19 @@ mod tests {
             .expect("Failed to register");
 
         let cred = wan.register_credential(&r, &reg_state, None).unwrap();
+        (wan, wa, cred, origin)
+    }
 
+    #[test]
+    fn webauthn_authenticator_wan_softpasskey_self_attest() {
+        let (wan, mut wa, cred, origin) = registered_passkey();
         let (chal, auth_state) = wan
             .new_challenge_authenticate_builder(vec![cred], None)
             .and_then(|b| wan.generate_challenge_authenticate(b))
             .unwrap();
 
         let r = wa
-            .do_authentication(Url::parse("https://localhost:8080").unwrap(), chal)
+            .do_authentication(origin, chal)
             .map_err(|e| {
                 error!("Error -> {:x?}", e);
                 e
@@ -570,5 +580,51 @@ mod tests {
             .authenticate_credential(&r, &auth_state)
             .expect("webauth authentication denied");
         info!("auth_res -> {:x?}", auth_res);
+    }
+
+    #[test]
+    fn operation_assertion_requires_the_entire_challenge() -> Result<(), WebauthnError> {
+        let (rp, mut passkey, credential, origin) = registered_passkey();
+        let builder = || rp.new_challenge_authenticate_builder(vec![credential.clone()], None);
+        let nonce = rp.generate_operation_nonce();
+        let context = [b"test:operation:".as_slice(), nonce.as_bytes()].concat();
+        let digest = compute_sha256(&context);
+        let expected = [nonce.as_bytes(), digest.as_slice()].concat();
+        let (request, state) =
+            rp.generate_challenge_authenticate_for_operation(builder()?, nonce, digest)?;
+        assert_eq!(request.public_key.challenge, expected);
+
+        let saved = serde_json::to_vec(&state)?;
+        let restored: AuthenticationState = serde_json::from_slice(&saved)?;
+        let mut sign = |options| {
+            passkey
+                .do_authentication(origin.clone(), options)
+                .expect("Failed to sign challenge")
+        };
+        let mut reply = sign(request.clone());
+        let result = rp.authenticate_credential(&reply, &restored)?;
+        assert_eq!(result.cred_id(), &credential.cred_id);
+
+        // Sign each variant so a digest change tests the challenge check with a valid signature
+        // and the original nonce. Two fresh requests would also differ in the nonce.
+        for index in 0..expected.len() {
+            let mut changed = request.clone();
+            changed.public_key.challenge[index] ^= 1;
+            let signed = sign(changed);
+            assert_eq!(
+                rp.authenticate_credential(&signed, &restored).unwrap_err(),
+                WebauthnError::MismatchedChallenge,
+                "changed challenge byte {index}"
+            );
+        }
+
+        let (ordinary, _) = rp.generate_challenge_authenticate(builder()?)?;
+        reply.response.signature = sign(ordinary).response.signature;
+        assert_eq!(
+            rp.authenticate_credential(&reply, &restored).unwrap_err(),
+            WebauthnError::AuthenticationFailure
+        );
+        assert_eq!(serde_json::to_vec(&restored)?, saved);
+        Ok(())
     }
 }

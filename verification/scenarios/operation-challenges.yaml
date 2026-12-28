@@ -21,3 +21,24 @@ scenarios:
       - kind: unit
         target: webauthn-rs-core
         test: core::tests::operation_challenges_preserve_freshness_and_the_digest
+
+  - id: authentication.operation-assertion
+    goal: Verify the entire signed challenge against the saved operation request.
+    given:
+      actor: relying party
+      authenticator: software passkey
+      operation_challenge_bytes: 64
+    when:
+      restore_state_from_json: true
+      signed_variants: one bit changed at each byte position
+      substitute_signature_from_ordinary_sign_in: true
+    expect:
+      matching_reply_returns_registered_credential_id: true
+      changed_nonce: MismatchedChallenge
+      changed_digest: MismatchedChallenge
+      unrelated_signature: AuthenticationFailure
+      saved_state: unchanged
+    checks:
+      - kind: unit
+        target: webauthn-authenticator-rs
+        test: softpasskey::tests::operation_assertion_requires_the_entire_challenge
